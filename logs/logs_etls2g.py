@@ -103,21 +103,33 @@ def get_application_status(df: pd.DataFrame):
   containers_count = int(df.get("containers_count").mean())
   active_containers_count = int(df.get("active_containers_count").mean())
 
+  message = "Sem Operação"
+
   if containers_count == 0 or active_containers_count == 0:
-    return "Sem Operação"
-  
+    return {
+      "message": message, 
+      "containersCount": containers_count, 
+      "activeContainersCount": active_containers_count
+    }
+
   active_containers_rate = active_containers_count / containers_count * 100
   
   if active_containers_rate < 25:
-    return "Capacidade Criticamente Reduzida"
-  if active_containers_rate < 50:
-    return "Capacidade Moderadamente Reduzida"
-  if active_containers_rate < 75:
-    return "Capacidade Reduzida"
-  if active_containers_rate < 90:
-    return "Capacidade "
-  
-  return "Operação Normal"
+    message = "Capacidade Criticamente Reduzida"
+  elif active_containers_rate < 50:
+    message = "Capacidade Moderadamente Reduzida"
+  elif active_containers_rate < 75:
+    message = "Capacidade Reduzida"
+  elif active_containers_rate < 90:
+    message = "Capacidade ..."
+  else:
+    message = "Operação Normal"
+
+  return {
+    "message": message, 
+    "containersCount": containers_count, 
+    "activeContainersCount": active_containers_count
+  }
 
 def get_distinct_errors(df: pd.DataFrame):
   errors_already_readed = []
@@ -160,7 +172,8 @@ def main_pipeline():
 
   response = {
     "kpis": {
-      "logsVolume": None
+      "logsVolume": None,
+      "status": None
     }
   }
 
@@ -168,8 +181,11 @@ def main_pipeline():
   response['kpis']['errorRate'] = get_error_rate(response['kpis']['logsVolume']["total"], response['kpis']['logsVolume']["errors"])
 
   response['kpis']['status'] = get_application_status(df)
+
   distincts_errors = get_distinct_errors(df)
   response['kpis']['errorCounting'] = len(distincts_errors)
+
+  print(response)
   
 def lambda_handler(event, context):
   main_pipeline()
