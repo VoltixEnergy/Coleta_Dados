@@ -463,7 +463,7 @@ def main_pipeline():
     payload = build_company_payload(df_company.copy(), reference_time=reference_time)
     upload_json_to_gold(s3_client, company_id, payload)
 
-  move_processed = os.getenv("MOVE_PROCESSED", "false").lower() == "true"
+  move_processed = os.getenv("MOVE_PROCESSED", "true").lower() == "true"
   if move_processed and processed_keys:
     move_processed_files(s3_client, processed_keys)
 
