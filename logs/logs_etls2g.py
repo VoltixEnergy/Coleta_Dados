@@ -362,7 +362,7 @@ def get_error_rate(total: int, error: int):
 
   error_rate = error / total * 100
 
-  return f"{error_rate:.2f}"
+  return float(f"{error_rate:.2f}")
 
 def get_application_status(df: pd.DataFrame):
   containers_count = int(df.get("containers_count").mean())
