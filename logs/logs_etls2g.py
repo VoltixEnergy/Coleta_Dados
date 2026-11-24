@@ -330,7 +330,12 @@ def load_csvs_from_silver(s3_client):
   for obj in files:
       resposta = s3_client.get_object(Bucket=BUCKET_SILVER, Key=obj["Key"])
       current_df = pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";")
-      current_df["created_at"] = pd.to_datetime(current_df["created_at"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+      current_df["created_at"] = (
+      pd.to_datetime(current_df["created_at"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+        .dt.tz_localize("UTC")
+        .dt.tz_convert(TIMEZONE)
+        .dt.tz_localize(None)
+      )
       current_df[["message", "scope", "stacktrace"]] = current_df[["message", "scope", "stacktrace"]].fillna("")
       df_list.append(current_df)
       read_keys.append(obj["Key"])
