@@ -183,15 +183,12 @@ def build_top_logs(df, logs_window_hours=LOGS_WINDOW_HOURS):
     return []
 
   df_source["message_normalized"] = df_source["message"].map(normalize_message)
-  # Para ERROR, combina normalizacao com os 36 primeiros caracteres para manter
-  # consistencia com get_distinct_errors e reduzir variacao de IDs longos.
+
+  # WARN agrupa pela mensagem normalizada; ERROR agrupa só pelos 36 primeiros
+  # caracteres da mensagem original (igual ao get_distinct_errors).
   df_source["message_group_key"] = df_source["message_normalized"]
   error_mask = df_source["level"] == "ERROR"
-  df_source.loc[error_mask, "message_group_key"] = (
-    df_source.loc[error_mask, "message_normalized"]
-    + "||"
-    + df_source.loc[error_mask, "message_normalized"].str[:36].fillna("")
-  )
+  df_source.loc[error_mask, "message_group_key"] = df_source.loc[error_mask, "message"].str[:36]
 
   group_keys = ["level", "scope", "message_group_key"]
 
