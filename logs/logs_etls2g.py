@@ -387,7 +387,7 @@ def get_application_status(df: pd.DataFrame):
   elif active_containers_rate < 75:
     message = "Capacidade Reduzida"
   elif active_containers_rate < 90:
-    message = "Capacidade ..."
+    message = "Capacidade Levemente Reduzida"
   else:
     message = "Operação Normal"
 
