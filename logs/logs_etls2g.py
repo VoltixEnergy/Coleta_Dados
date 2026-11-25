@@ -308,41 +308,40 @@ def move_processed_files(s3_client, keys):
   print(f"[LOAD] {len(keys)} arquivo(s) movido(s) para '{BUCKET_SILVER_AFTER_PREFIX}'.")
 
 def load_csvs_from_silver(s3_client):
-  print(f"[EXTRACT] Listando '{BUCKET_SILVER_BEFORE_PREFIX}' no bucket '{BUCKET_SILVER}'...")
-  
-  files = []
+  cutoff = datetime.now(ZoneInfo("UTC")) - timedelta(hours=HISTORIC_WINDOW_HOURS + 1)
+
+  new_files, recent_processed = [], []
   paginator = s3_client.get_paginator("list_objects_v2")
   for page in paginator.paginate(Bucket=BUCKET_SILVER, Prefix=BUCKET_SILVER_BEFORE_PREFIX):
-      for obj in page.get("Contents", []):
-          if obj["Key"].startswith(BUCKET_SILVER_AFTER_PREFIX):
-              continue
-          if obj["Key"].endswith(".csv"):
-              files.append(obj)
+    for obj in page.get("Contents", []):
+      if not obj["Key"].endswith(".csv"):
+        continue
+      if obj["Key"].startswith(BUCKET_SILVER_AFTER_PREFIX):
+        if obj["LastModified"] >= cutoff:
+          recent_processed.append(obj)
+      else:
+        new_files.append(obj)
 
-  if not files:
-      print("[Aviso] Nenhum CSV encontrado no Silver.")
-      return pd.DataFrame(), []
-
-  files.sort(key=lambda obj: obj["LastModified"], reverse=True)
+  if not new_files and not recent_processed:
+    return pd.DataFrame(), []
 
   df_list = []
-  read_keys = []
-  for obj in files:
-      resposta = s3_client.get_object(Bucket=BUCKET_SILVER, Key=obj["Key"])
-      current_df = pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";")
-      current_df["created_at"] = (
-      pd.to_datetime(current_df["created_at"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
-        .dt.tz_localize("UTC")
-        .dt.tz_convert(TIMEZONE)
-        .dt.tz_localize(None)
-      )
-      current_df[["message", "scope", "stacktrace"]] = current_df[["message", "scope", "stacktrace"]].fillna("")
-      df_list.append(current_df)
-      read_keys.append(obj["Key"])
+  for obj in new_files + recent_processed:
+    resposta = s3_client.get_object(Bucket=BUCKET_SILVER, Key=obj["Key"])
+    current_df = pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";")
+    current_df["created_at"] = (
+          pd.to_datetime(current_df["created_at"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+            .dt.tz_localize("UTC")
+            .dt.tz_convert(TIMEZONE)
+            .dt.tz_localize(None)
+          )
+    current_df[["message", "scope", "stacktrace"]] = current_df[["message", "scope", "stacktrace"]].fillna("")
+    df_list.append(current_df)
 
   df = pd.concat(df_list, ignore_index=True)
   df = df[df["created_at"].notna()].copy()
-  print(f"[EXTRACT] {len(files)} arquivo(s) lido(s), {len(df)} registros.")
+
+  read_keys = [obj["Key"] for obj in new_files]  # só os novos serão movidos
   return df, read_keys
 
 def get_log_levels(df: pd.DataFrame):
