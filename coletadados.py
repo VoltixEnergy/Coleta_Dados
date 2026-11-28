@@ -49,7 +49,7 @@ TOTAL_CICLOS = (DURACAO_MINUTOS * 60) // INTERVALO_SEGUNDOS
 IMPACTO_DOCKER_PCT = 2
 
 
-def enviar_para_s3(caminho_arquivo_local, nome_arquivo_apenas):
+def enviar_para_s3(caminho_arquivo_local: str, nome_arquivo_apenas: str):
 
     bucket_name = os.getenv("S3_BUCKET_BRONZE")
 
@@ -63,7 +63,7 @@ def enviar_para_s3(caminho_arquivo_local, nome_arquivo_apenas):
     try:
         s3_client = boto3.client("s3")
 
-        chave_s3 = f"raw/data/{nome_arquivo_apenas}"
+        chave_s3 = f"raw/{nome_arquivo_apenas}"
 
         print(
             f"\n[S3] Enviando arquivo '{nome_arquivo_apenas}' "
@@ -553,7 +553,7 @@ def capturar():
     # Envia o arquivo para o S3
     enviar_para_s3(
         caminho_arquivo_local,
-        nome_arquivo_apenas
+        f"data/{nome_arquivo_apenas}"
     )
 
 if __name__ == "__main__":
