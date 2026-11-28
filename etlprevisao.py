@@ -61,11 +61,20 @@ CENARIOS = {
 }
 PONTOS_REGRESSAO = 12   # a regressão usa até os últimos 12 pontos do cenário
 LIMITE_PADRAO = 80.0    # usado se o servidor não tiver limite cadastrado na tabela metrica
+MINIMO_PADRAO = 0.0     # usado se o servidor não tiver mínimo cadastrado na tabela metrica
+
+# Tipos de alerta (campo "alert_type"), a mesma regra da ETL Gold (etls2g.py)
+ALERTA_ABAIXO_MINIMO = -1   # valor abaixo do mínimo cadastrado
+ALERTA_PROXIMO_MAXIMO = 0   # valor já chegou a 75% do máximo (sem ultrapassá-lo)
+ALERTA_ACIMA_MAXIMO = 1     # valor acima do máximo cadastrado
+PROXIMO_MAXIMO_PCT = 0.75   # a partir de quanto do máximo vira "próximo do máximo"
 
 # Preenchido na execução: a empresa dona de cada servidor (mac -> id da empresa).
 EMPRESAS = {}
 # Preenchido na execução: limite máximo de cada servidor (mac -> {"cpu": 80.0, "ram": 85.0, "disco": 90.0}).
 LIMITES = {}
+# Preenchido na execução: limite mínimo de cada servidor (mac -> {"cpu": 5.0, ...}).
+MINIMOS = {}
 
 
 # ==============================================================================
@@ -127,20 +136,24 @@ def carregar_empresas():
         cursor.execute("SELECT endereco_mac, empresa_id FROM instancia WHERE deletado_em IS NULL")
         empresas = {formatar_mac(mac): str(empresa_id) for mac, empresa_id in cursor.fetchall()}
 
-        # limite máximo de CPU e RAM de cada servidor (tabela metrica), que a página mostra como reta no gráfico
+        # limites mínimo e máximo de CPU, RAM e disco de cada servidor (tabela metrica);
+        # o máximo a página mostra como reta no gráfico e os dois definem o tipo do alerta
         cursor.execute("""
-            SELECT i.endereco_mac, e.nome, m.maximo
+            SELECT i.endereco_mac, e.nome, m.minimo, m.maximo
             FROM metrica m
             JOIN especificacao e ON e.id = m.especificacao_id
             JOIN instancia i ON i.id = m.instancia_id
             WHERE m.deletado_em IS NULL
               AND i.deletado_em IS NULL
               AND e.nome IN ('cpu_use_percent', 'ram_use_percent', 'disk_use_percent')
-              AND m.maximo IS NOT NULL
         """)
         chave_da_metrica = {dados[1]: chave for chave, dados in COMPONENTES.items()}
-        for mac, nome_metrica, maximo in cursor.fetchall():
-            LIMITES.setdefault(formatar_mac(mac), {})[chave_da_metrica[nome_metrica]] = float(maximo)
+        for mac, nome_metrica, minimo, maximo in cursor.fetchall():
+            comp = chave_da_metrica[nome_metrica]
+            if minimo is not None:   # vazio no banco: vale MINIMO_PADRAO / LIMITE_PADRAO
+                MINIMOS.setdefault(formatar_mac(mac), {})[comp] = float(minimo)
+            if maximo is not None:
+                LIMITES.setdefault(formatar_mac(mac), {})[comp] = float(maximo)
     finally:
         conexao.close()
     print(f"[BANCO] {len(empresas)} servidor(es) com empresa cadastrada e {len(LIMITES)} com limites.")
@@ -287,6 +300,7 @@ def montar_servidores(historico):
             "ram": [historico[mac][h][1] for h in horarios],
             "disco": [historico[mac][h][2] for h in horarios],
             "limites": LIMITES.get(mac, {}),   # {"cpu": ..., "ram": ..., "disco": ...}; vazio se não cadastrado
+            "minimos": MINIMOS.get(mac, {}),   # mesmo formato, com o limite mínimo
         })
     return servidores
 
@@ -405,8 +419,44 @@ def media_dos_servidores(series):
     return resultado
 
 
-def montar_visao(serie, limites, cenario):
-    """O que a página precisa para desenhar um gráfico: medidos, previstos, limite e R² de cada componente."""
+def tipo_alerta(valor, minimo, maximo):
+    """
+    Mesma regra da ETL Gold: 1 = acima do máximo, -1 = abaixo do mínimo,
+    0 = a partir de 75% do máximo (sem passar dele), None = valor normal.
+    Diferença: aqui chegar ao máximo já conta como 1, porque a previsão é cortada em 100%
+    (com máximo 100 o valor previsto nunca ficaria "maior" que ele).
+    """
+    if valor >= maximo:
+        return ALERTA_ACIMA_MAXIMO
+    if valor < minimo:
+        return ALERTA_ABAIXO_MINIMO
+    if valor >= maximo * PROXIMO_MAXIMO_PCT:
+        return ALERTA_PROXIMO_MAXIMO
+    return None
+
+
+def alerta_e_novo(tipo, tipo_atual):
+    """
+    True se o tipo previsto é uma situação nova (pior) em relação a agora.
+    O que já acontece hoje é alerta atual (Gold), não previsão; e quem já está acima
+    do máximo não gera "próximo do máximo".
+    """
+    if tipo is None or tipo == tipo_atual:
+        return False
+    if tipo == ALERTA_PROXIMO_MAXIMO and tipo_atual == ALERTA_ACIMA_MAXIMO:
+        return False
+    return True
+
+
+MENSAGENS_ALERTA = {
+    ALERTA_ACIMA_MAXIMO:   "{nome} deve passar do máximo de {maximo:.0f}% (prev. {valor:.1f}%)",
+    ALERTA_PROXIMO_MAXIMO: "{nome} deve chegar perto do máximo de {maximo:.0f}% (prev. {valor:.1f}%)",
+    ALERTA_ABAIXO_MINIMO:  "{nome} deve ficar abaixo do mínimo de {minimo:.0f}% (prev. {valor:.1f}%)",
+}
+
+
+def montar_visao(serie, limites, minimos, cenario):
+    """O que a página precisa para desenhar um gráfico: medidos, previstos, limites e R² de cada componente."""
     passo = timedelta(hours=cenario["passo_horas"])
     ultimo = serie["datas"][-1]
 
@@ -420,6 +470,7 @@ def montar_visao(serie, limites, cenario):
             "medido": [round(v, 1) for v in serie[comp][-cenario["historico"]:]],
             "previsto": previstos,
             "limite": round(limites[comp], 1),
+            "minimo": round(minimos[comp], 1),
             "r2": round(r2, 2),
             "pontos_regressao": usados,
         }
@@ -430,43 +481,60 @@ def montar_previsao(servidores):
     """
     Monta a previsão pronta de cada cenário. Para cada um:
       - "visoes": um gráfico por servidor (pelo MAC) e um "todos" (a média dos servidores);
-      - "alertas": o primeiro momento em que cada servidor VAI passar do limite (CPU, RAM ou disco).
-                   Só entra quem hoje está abaixo do limite; quem já passou dele é alerta atual (Gold);
+      - "alertas": o primeiro momento em que cada servidor VAI entrar em cada tipo de alerta
+                   (CPU, RAM ou disco), com "alert_type" igual ao da Gold:
+                   -1 = abaixo do mínimo | 0 = próximo do máximo (>= 75%) | 1 = acima do máximo.
+                   Só entra situação nova: o que já acontece agora é alerta atual (Gold);
       - "servidores_em_alerta" e "total_servidores" (KPI).
     """
     previsao = {}
     for codigo, cenario in CENARIOS.items():
         series = {}
         limites = {}
+        minimos = {}
         for s in servidores:
             series[s["id"]] = agrupar_servidor(s, cenario["passo_horas"])
             limites[s["id"]] = {comp: s["limites"].get(comp, LIMITE_PADRAO) for comp in COMPONENTES}
+            minimos[s["id"]] = {comp: s.get("minimos", {}).get(comp, MINIMO_PADRAO) for comp in COMPONENTES}
 
         series["todos"] = media_dos_servidores([series[s["id"]] for s in servidores])
         limites["todos"] = {
             comp: sum(limites[s["id"]][comp] for s in servidores) / len(servidores) for comp in COMPONENTES
         }
+        minimos["todos"] = {
+            comp: sum(minimos[s["id"]][comp] for s in servidores) / len(servidores) for comp in COMPONENTES
+        }
 
         visoes = {}
         for chave in series:
-            visoes[chave] = montar_visao(series[chave], limites[chave], cenario)
+            visoes[chave] = montar_visao(series[chave], limites[chave], minimos[chave], cenario)
 
         alertas = []
         for s in servidores:
             visao = visoes[s["id"]]
             for comp, (nome, _) in COMPONENTES.items():
-                limite = visao[comp]["limite"]
-                if s[comp][-1] >= limite:
-                    continue   # já está acima do limite agora: isso é um alerta atual (da Gold), não uma previsão
+                maximo = visao[comp]["limite"]
+                minimo = visao[comp]["minimo"]
+                if minimo >= maximo:
+                    continue   # faixa inválida no cadastro: não dá para classificar
+                tipo_atual = tipo_alerta(s[comp][-1], minimo, maximo)
+
+                ja_avisados = set()
                 for i, valor in enumerate(visao[comp]["previsto"]):
-                    if valor >= limite:
-                        alertas.append({
-                            "data": visao["labels_previsao"][i],
-                            "servidor": s["nome"],
-                            "mensagem": f"{nome} deve passar de {limite:.0f}% (prev. {valor:.1f}%)",
-                        })
-                        break   # só o primeiro momento em que passa do limite
-        alertas.sort(key=lambda a: a["data"])
+                    tipo = tipo_alerta(valor, minimo, maximo)
+                    if tipo in ja_avisados or not alerta_e_novo(tipo, tipo_atual):
+                        continue
+                    ja_avisados.add(tipo)   # só o primeiro momento de cada tipo
+                    alertas.append({
+                        "data": visao["labels_previsao"][i],
+                        "servidor": s["nome"],
+                        "componente": comp,
+                        "alert_type": tipo,   # -1 abaixo do mínimo | 0 próximo do máximo | 1 acima do máximo
+                        "mensagem": MENSAGENS_ALERTA[tipo].format(
+                            nome=nome, minimo=minimo, maximo=maximo, valor=valor
+                        ),
+                    })
+        alertas.sort(key=lambda a: (a["data"], -a["alert_type"]))
 
         previsao[codigo] = {
             "nome": cenario["nome"],
