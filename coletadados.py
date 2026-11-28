@@ -42,7 +42,7 @@ ALL_COMPONENTS = [
 ] + COMPONENTES_METRICAS
 
 INTERVALO_SEGUNDOS = 10
-DURACAO_MINUTOS = 5
+DURACAO_MINUTOS = 1
 TOTAL_CICLOS = (DURACAO_MINUTOS * 60) // INTERVALO_SEGUNDOS
 
 # Impacto de cada Docker nas métricas
@@ -63,11 +63,11 @@ def enviar_para_s3(caminho_arquivo_local, nome_arquivo_apenas):
     try:
         s3_client = boto3.client("s3")
 
-        chave_s3 = f"raw/{nome_arquivo_apenas}"
+        chave_s3 = f"raw/data/{nome_arquivo_apenas}"
 
         print(
             f"\n[S3] Enviando arquivo '{nome_arquivo_apenas}' "
-            f"para '{bucket_name}/raw'..."
+            f"para '{bucket_name}/raw/data/'..."
         )
 
         s3_client.upload_file(
