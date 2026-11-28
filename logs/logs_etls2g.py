@@ -120,12 +120,16 @@ def build_historic_chart(df, reference_time=None):
   window_start = bucket_range[0]
   window_limit = window_end + pd.Timedelta(minutes=HISTORIC_BUCKET_MINUTES)
 
+  # Labels vêm da ETL (mesmo referencial de tempo dos dados), o front só plota.
+  labels = [bucket.strftime("%H:%M") for bucket in bucket_range]
+  empty_data = [[0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS]
+
   if df.empty:
-    return [[0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS]
+    return {"labels": labels, "data": empty_data}
 
   df_window = df[(df["created_at"] >= window_start) & (df["created_at"] < window_limit)].copy()
   if df_window.empty:
-    return [[0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS, [0] * HISTORIC_BUCKETS]
+    return {"labels": labels, "data": empty_data}
 
   df_window["bucket"] = df_window["created_at"].dt.floor(f"{HISTORIC_BUCKET_MINUTES}min")
   grouped = (
@@ -141,7 +145,7 @@ def build_historic_chart(df, reference_time=None):
     )
     historic.append([int(value) for value in level_series.tolist()])
 
-  return historic
+  return {"labels": labels, "data": historic}
 
 
 def build_server_chart(df):
@@ -594,16 +598,18 @@ def run_section_9_tests():
   df_company = df[df["empresa_id"] == company_id].copy()
 
   historic = build_historic_chart(df_company, reference_time=base_time)
-  assert len(historic) == 3
-  assert all(len(item) == 36 for item in historic)
+  assert len(historic["labels"]) == HISTORIC_BUCKETS
+  assert historic["labels"][-1] == base_time.floor("20min").strftime("%H:%M")
+  assert len(historic["data"]) == 3
+  assert all(len(item) == HISTORIC_BUCKETS for item in historic["data"])
   in_window_count = len(
     df_company[
       (df_company["created_at"] >= (base_time.floor("20min") - pd.Timedelta(minutes=(HISTORIC_BUCKETS - 1) * HISTORIC_BUCKET_MINUTES)))
       & (df_company["created_at"] < (base_time.floor("20min") + pd.Timedelta(minutes=20)))
     ]
   )
-  assert sum(sum(item) for item in historic) == in_window_count
-  assert any(value == 0 for value in historic[0] + historic[1] + historic[2])
+  assert sum(sum(item) for item in historic["data"]) == in_window_count
+  assert any(value == 0 for value in historic["data"][0] + historic["data"][1] + historic["data"][2])
 
   server = build_server_chart(df_company)
   assert len(server["labels"]) == len(server["data"])
