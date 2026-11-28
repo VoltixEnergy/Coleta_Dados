@@ -29,14 +29,14 @@ def carregar_csvs_da_bronze(s3_client):
         (pd.DataFrame, list[str]): os dados lidos e a lista com o nome (chave)
         de cada arquivo lido.
     """
-    print(f"[EXTRACT] Lendo arquivos da pasta 'raw/' no bucket '{BUCKET_BRONZE}'...")
+    print(f"[EXTRACT] Lendo arquivos da pasta 'raw/data/' no bucket '{BUCKET_BRONZE}'...")
 
     lista_dfs = []
     chaves_lidas = []  # guarda os nomes dos arquivos para movê-los depois
 
     paginator = s3_client.get_paginator("list_objects_v2")
 
-    for page in paginator.paginate(Bucket=BUCKET_BRONZE, Prefix="raw/"):
+    for page in paginator.paginate(Bucket=BUCKET_BRONZE, Prefix="raw/data/"):
         for obj in page.get("Contents", []):
             chave = obj["Key"]
 
@@ -49,7 +49,7 @@ def carregar_csvs_da_bronze(s3_client):
                 chaves_lidas.append(chave)
 
     if not lista_dfs:
-        print("[Aviso] Nenhum arquivo CSV novo encontrado na pasta 'raw/'.")
+        print("[Aviso] Nenhum arquivo CSV novo encontrado na pasta 'raw/data/'.")
         return pd.DataFrame(), []
 
     df_consolidado = pd.concat(lista_dfs, ignore_index=True)
@@ -59,11 +59,11 @@ def carregar_csvs_da_bronze(s3_client):
 
 def mover_para_processed(s3_client, chaves):
     """
-    Move cada arquivo de 'raw/' para 'processed/' dentro do Bucket Bronze.
+    Move cada arquivo de 'raw/data/' para 'processed/' dentro do Bucket Bronze.
     No S3 não existe "mover": primeiro copia para o novo lugar, depois apaga o original.
     """
     for chave in chaves:
-        nova_chave = chave.replace("raw/", "processed/", 1)
+        nova_chave = chave.replace("raw/data/", "processed/", 1)
 
         # 1) copia para processed/
         s3_client.copy_object(
@@ -71,7 +71,7 @@ def mover_para_processed(s3_client, chaves):
             CopySource={"Bucket": BUCKET_BRONZE, "Key": chave},
             Key=nova_chave,
         )
-        # 2) apaga o original de raw/
+        # 2) apaga o original de raw/data/
         s3_client.delete_object(Bucket=BUCKET_BRONZE, Key=chave)
 
     print(f"[MOVE] {len(chaves)} arquivo(s) movido(s) para 'processed/'.")
@@ -199,12 +199,12 @@ def salvar_csv_no_s3(s3_client, df, chave_s3):
 def executar_etl():
     """
     Pipeline ETL:
-    Extração (raw/) -> Limpeza -> Transformação -> Carga (Silver) -> Move para processed/
+    Extração (raw/data/) -> Limpeza -> Transformação -> Carga (Silver) -> Move para processed/
     """
     try:
         s3_client = boto3.client("s3")
 
-        # 1. Extração: lê só o que está em raw/ (ou seja, só os novos)
+        # 1. Extração: lê só o que está em raw/data/ (ou seja, só os novos)
         df_bruto, chaves_lidas = carregar_csvs_da_bronze(s3_client)
         if df_bruto.empty:
             print("[Info] Fluxo interrompido: nenhum dado para processar.")
@@ -227,7 +227,7 @@ def executar_etl():
         salvar_csv_no_s3(s3_client, df_resumo, chave_resumo)
 
         # 5. Só move para processed/ DEPOIS de salvar tudo com sucesso.
-        # Se algo der erro antes, os arquivos continuam em raw/ e serão lidos de novo.
+        # Se algo der erro antes, os arquivos continuam em raw/data/ e serão lidos de novo.
         mover_para_processed(s3_client, chaves_lidas)
 
         print("\n[SUCESSO] Pipeline ETL executado com êxito!")
