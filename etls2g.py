@@ -21,6 +21,7 @@ BUCKET_GOLD = os.getenv("S3_BUCKET_GOLD")
 PREFIXO_SILVER = "silver/detalhado/"   # de onde lemos
 PASTA_GOLD = "gold/"                   # dashboard de cada empresa -> gold/<id_da_empresa>.json
 PASTA_ALERTAS = "alerts/"              # alertas de cada empresa  -> alerts/<id_da_empresa>.json
+PASTA_COMPARACAO = "gold/comparacao/"
 
 FUSO_COLETA = "America/Sao_Paulo"
 
@@ -49,6 +50,8 @@ LIMITES = {}
 
 
 EMPRESAS = {}
+# Mapa empresa_id -> nome (preenchido ao carregar do banco)
+EMPRESAS_NOMES = {}
 
 
 # ==============================================================================
@@ -67,6 +70,18 @@ def meio_termo_por_grupo(df, chaves, colunas):
     """Mesma ideia do meio_termo, mas calculada para cada grupo (cada servidor)."""
     grupos = df.groupby(chaves)[colunas]
     return (grupos.mean() + grupos.median()) / 2
+
+
+def _safe_name(s):
+    """Sanitiza um valor para uso em nome de arquivo/S3 key."""
+    if s is None:
+        return "unknown"
+    nome = str(s)
+    # substitui caracteres problemáticos
+    for bad in [":", "/", "\\\\", " ", "#", "?", "&", "%", "$", "@", "!", "*", '"', "'", "`", "<", ">", "|", "{", "}", "[", "]", "+", "="]:
+        nome = nome.replace(bad, "_")
+    # limita tamanho
+    return nome[:200]
 
 
 def decimal(valor):
@@ -129,6 +144,67 @@ def carregar_silver(s3_client):
     return df
 
 
+def carregar_ultimas_execucoes(s3_client):
+
+    arquivos = []
+
+    paginator = s3_client.get_paginator("list_objects_v2")
+
+    for page in paginator.paginate(
+        Bucket=BUCKET_SILVER,
+        Prefix=PREFIXO_SILVER
+    ):
+        for obj in page.get("Contents", []):
+            if obj["Key"].endswith(".csv"):
+                arquivos.append(obj)
+
+
+    if len(arquivos) < 2:
+        print("[Aviso] Não existem arquivos suficientes para comparação.")
+        return None, None
+
+
+    # Ordena do mais antigo para o mais recente
+    arquivos.sort(
+        key=lambda x: x["LastModified"]
+    )
+
+    arquivo_anterior = arquivos[-2]["Key"]
+    arquivo_atual = arquivos[-1]["Key"]
+
+    def ler_arquivo(chave):
+
+        resposta = s3_client.get_object(
+            Bucket=BUCKET_SILVER,
+            Key=chave
+        )
+
+        return pd.read_csv(
+            io.BytesIO(resposta["Body"].read()),
+            sep=";"
+        )
+
+
+    df_anterior = ler_arquivo(arquivo_anterior)
+    df_atual = ler_arquivo(arquivo_atual)
+
+    # Normaliza o formato do MAC nos dataframes lidos para garantir que o mapeamento
+    # EMPRESAS[mac] funcione (formato E0:D5:...). Não alteramos mais nada.
+    def _normalizar_mac_col(df):
+        if "mac_address" in df.columns:
+            df = df.copy()
+            # Usa formatar_mac para garantir o mesmo formato que o banco (XX:YY:...)
+            df["mac_address"] = df["mac_address"].apply(formatar_mac)
+        else:
+            print("[Aviso] Arquivo de comparação sem coluna 'mac_address'.")
+        return df
+
+    df_anterior = _normalizar_mac_col(df_anterior)
+    df_atual = _normalizar_mac_col(df_atual)
+
+    return df_anterior, df_atual
+
+
 def conectar_banco():
     """Conecta no MySQL com as variáveis de ambiente: DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_DATABASE."""
     return mysql.connector.connect(
@@ -163,9 +239,36 @@ def carregar_limites():
     try:
         cursor = conexao.cursor()
 
-        cursor.execute("SELECT endereco_mac, empresa_id FROM instancia WHERE deletado_em IS NULL")
-        empresas = {formatar_mac(mac): str(empresa_id) for mac, empresa_id in cursor.fetchall()}
+        # Tenta ler também o nome da empresa com um JOIN; se a tabela 'empresa' não existir
+        # ou ocorrer erro, cai para a consulta simples (sem nomes).
+        empresas = {}
+        empresa_nomes = {}
+        try:
+            cursor.execute(
+                """
+                SELECT i.endereco_mac, i.empresa_id, e.nome
+                FROM instancia i
+                LEFT JOIN empresa e ON e.id = i.empresa_id
+                WHERE i.deletado_em IS NULL
+                """
+            )
+            linhas_inst = cursor.fetchall()
+            for mac, empresa_id, empresa_nome in linhas_inst:
+                empresas[formatar_mac(mac)] = str(empresa_id) if empresa_id is not None else None
+                if empresa_id is not None and empresa_nome is not None:
+                    empresa_nomes[str(empresa_id)] = empresa_nome
+        except Exception:
+            # fallback: só pega endereco_mac e empresa_id
+            cursor.execute("SELECT endereco_mac, empresa_id FROM instancia WHERE deletado_em IS NULL")
+            linhas_inst = cursor.fetchall()
+            empresas = {formatar_mac(mac): str(empresa_id) for mac, empresa_id in linhas_inst}
+            empresa_nomes = {}
 
+        # Armazena nomes globalmente para uso na geração de JSONs
+        global EMPRESAS_NOMES
+        EMPRESAS_NOMES = empresa_nomes
+
+        # Consulta as métricas como antes
         cursor.execute("""
             SELECT i.endereco_mac, m.id, e.nome, m.minimo, m.maximo, m.unidade_medida
             FROM metrica m
@@ -454,6 +557,74 @@ def montar_dashboard(df, agora):
     return dashboard, {"alert_sender_data": alertas}
 
 
+def comparar_metricas(df_anterior, df_atual):
+    """
+    Compara a coleta anterior com a atual
+    por servidor (MAC).
+    """
+
+    comparacao = df_atual.merge(
+        df_anterior,
+        on="mac_address",
+        suffixes=("_atual", "_anterior")
+    )
+
+
+    comparacao["variacao_cpu"] = (
+        comparacao["cpu_use_percent_atual"]
+        -
+        comparacao["cpu_use_percent_anterior"]
+    )
+
+
+    comparacao["variacao_ram"] = (
+        comparacao["ram_use_percent_atual"]
+        -
+        comparacao["ram_use_percent_anterior"]
+    )
+
+
+    comparacao["variacao_disco"] = (
+        comparacao["disk_use_percent_atual"]
+        -
+        comparacao["disk_use_percent_anterior"]
+    )
+
+
+    comparacao["variacao_rede_enviada"] = (
+        comparacao["network_sent_atual"]
+        -
+        comparacao["network_sent_anterior"]
+    )
+
+
+    comparacao["variacao_rede_recebida"] = (
+        comparacao["network_received_atual"]
+        -
+        comparacao["network_received_anterior"]
+    )
+
+
+    comparacao["variacao_pacotes_perdidos"] = (
+        comparacao["package_drop_total_atual"]
+        -
+        comparacao["package_drop_total_anterior"]
+    )
+
+    # Associa a empresa de cada servidor (mapa carregado do banco via carregar_limites)
+    # Nota: EMPRESAS tem chaves no formato padronizado (E0:D5:...).
+    comparacao["empresa_id"] = comparacao["mac_address"].map(EMPRESAS)
+
+    sem_empresa = sorted(comparacao.loc[comparacao["empresa_id"].isna(), "mac_address"].unique())
+    if sem_empresa:
+        print(f"[Aviso] Servidores sem empresa no banco (serão gravados em 'sem_empresa'): {sem_empresa}")
+
+    # Não removemos as linhas sem empresa aqui: elas serão gravadas em uma pasta 'sem_empresa'.
+    return comparacao
+
+# Previsão desativada: função gerar_previsao_7_dias removida por solicitação.
+
+
 # ==============================================================================
 # 4. LOAD
 # ==============================================================================
@@ -476,6 +647,83 @@ def salvar_json_no_s3(s3_client, dados, chave_s3):
     )
     print(f"[LOAD] JSON salvo em: s3://{BUCKET_GOLD}/{chave_s3}")
 
+# Comparacão
+
+def salvar_comparacao_json(s3_client, df, ultima_leitura_map=None, ativa_map=None):
+    """
+    Agrupa a comparação por empresa e grava um JSON por empresa em
+    <PASTA_COMPARACAO><empresa_id>.json contendo um array de objetos com as chaves:
+      servidor, atual, penultima, variacao
+    Retorna o dicionário de agrupamento também para uso interno.
+    """
+    grupos = {}
+    if df is None or df.empty:
+        print("[Info] Nenhuma comparação disponível para agrupar.")
+        return grupos
+
+    for _, linha in df.iterrows():
+        empresa = linha.get("empresa_id")
+        key = str(empresa) if pd.notna(empresa) else "sem_empresa"
+
+        # servidor (fallback para MAC caso instancia_id_atual falte)
+        if "instancia_id_atual" in linha.index and pd.notna(linha.get("instancia_id_atual")):
+            servidor = linha.get("instancia_id_atual")
+        else:
+            servidor = linha.get("mac_address")
+
+        item = {
+            "servidor": servidor,
+            "mac_address": linha.get("mac_address"),
+            "ultima_leitura": (ultima_leitura_map.get(linha.get("mac_address")) if ultima_leitura_map else None),
+            "atual": {
+                "cpu": round(float(linha.get("cpu_use_percent_atual") or 0), 2) if pd.notna(linha.get("cpu_use_percent_atual")) else None,
+                "ram": round(float(linha.get("ram_use_percent_atual") or 0), 2) if pd.notna(linha.get("ram_use_percent_atual")) else None,
+                "disco": round(float(linha.get("disk_use_percent_atual") or 0), 2) if pd.notna(linha.get("disk_use_percent_atual")) else None,
+                "rede_enviada": round(float(linha.get("network_sent_atual") or 0), 2) if pd.notna(linha.get("network_sent_atual")) else None,
+                "rede_recebida": round(float(linha.get("network_received_atual") or 0), 2) if pd.notna(linha.get("network_received_atual")) else None,
+                "pacotes_perdidos": round(float(linha.get("package_drop_total_atual") or 0), 2) if pd.notna(linha.get("package_drop_total_atual")) else None,
+            },
+            "penultima": {
+                "cpu": round(float(linha.get("cpu_use_percent_anterior") or 0), 2) if pd.notna(linha.get("cpu_use_percent_anterior")) else None,
+                "ram": round(float(linha.get("ram_use_percent_anterior") or 0), 2) if pd.notna(linha.get("ram_use_percent_anterior")) else None,
+                "disco": round(float(linha.get("disk_use_percent_anterior") or 0), 2) if pd.notna(linha.get("disk_use_percent_anterior")) else None,
+                "rede_enviada": round(float(linha.get("network_sent_anterior") or 0), 2) if pd.notna(linha.get("network_sent_anterior")) else None,
+                "rede_recebida": round(float(linha.get("network_received_anterior") or 0), 2) if pd.notna(linha.get("network_received_anterior")) else None,
+                "pacotes_perdidos": round(float(linha.get("package_drop_total_anterior") or 0), 2) if pd.notna(linha.get("package_drop_total_anterior")) else None,
+            },
+            "variacao": {
+                "cpu": round(float(linha.get("variacao_cpu") or 0), 2) if pd.notna(linha.get("variacao_cpu")) else None,
+                "ram": round(float(linha.get("variacao_ram") or 0), 2) if pd.notna(linha.get("variacao_ram")) else None,
+                "disco": round(float(linha.get("variacao_disco") or 0), 2) if pd.notna(linha.get("variacao_disco")) else None,
+                "rede_enviada": round(float(linha.get("variacao_rede_enviada") or 0), 2) if pd.notna(linha.get("variacao_rede_enviada")) else None,
+                "rede_recebida": round(float(linha.get("variacao_rede_recebida") or 0), 2) if pd.notna(linha.get("variacao_rede_recebida")) else None,
+                "pacotes_perdidos": round(float(linha.get("variacao_pacotes_perdidos") or 0), 2) if pd.notna(linha.get("variacao_pacotes_perdidos")) else None,
+            },
+        }
+
+        grupos.setdefault(key, []).append(item)
+
+    # Grava um arquivo por empresa contendo apenas a lista de comparações
+    for empresa_key, items in grupos.items():
+        chave = f"{PASTA_COMPARACAO}{empresa_key}.json"
+        s3_client.put_object(
+            Bucket=BUCKET_GOLD,
+            Key=chave,
+            Body=json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8"),
+            ContentType="application/json",
+        )
+        print(f"[SUCESSO] Comparação por empresa salva em: s3://{BUCKET_GOLD}/{chave}")
+
+    print(f"[INFO] Comparação agrupada por {len(grupos)} empresa(s).")
+    return grupos
+
+def salvar_comparacao_gold(s3_client, df_comparacao):
+    """Compatibilidade: wrapper que salva a comparação por empresa no diretório de comparações."""
+    salvar_comparacao_json(s3_client, df_comparacao)
+
+
+# Previsão desativada: função salvar_previsao_json removida por solicitação.
+
 
 # ==============================================================================
 # 5. ORQUESTRAÇÃO / FLUXO PRINCIPAL
@@ -497,6 +745,22 @@ def executar_gold():
         if df.empty:
             print("[Info] Fluxo interrompido: nenhum dado para processar.")
             return
+
+        # Comparação entre última e penúltima coleta
+        df_anterior, df_atual = carregar_ultimas_execucoes(s3_client)
+
+        if df_anterior is not None and df_atual is not None:
+
+            df_comparacao = comparar_metricas(
+                    df_anterior,
+                    df_atual
+                )
+            print(df_comparacao.columns.tolist())
+
+            # previsao_por_empresa removed (previsões não são geradas)
+
+        else:
+            print("[Info] Comparação não realizada.")
 
         df = preparar_dados(df)
 
@@ -523,10 +787,32 @@ def executar_gold():
             print("[Info] Nenhum servidor com empresa cadastrada: nada foi gravado.")
             return
 
+        # Agora que os dados foram preparados, montamos um mapa de última leitura e atividade
+        agora = pd.Timestamp.now(tz="UTC")
+        ultimo_por_mac = df.groupby("mac_address")["created_at"].max()
+        ultima_leitura_map = {mac: iso_utc(ts) for mac, ts in ultimo_por_mac.items()}
+        ativa_map = {mac: ((agora - ts) <= pd.Timedelta(minutes=INATIVO_APOS_MIN)) for mac, ts in ultimo_por_mac.items()}
+
+        # Salva a comparação agrupada por empresa (arquivo por empresa contendo atual/penultima/variacao)
+        comparacao_por_empresa = salvar_comparacao_json(s3_client, df_comparacao, ultima_leitura_map, ativa_map)
+
         # Um JSON por empresa: cada um só enxerga os servidores da própria empresa.
         for empresa_id, df_empresa in df.groupby("empresa_id"):
             dashboard, alertas = montar_dashboard(df_empresa.drop(columns="empresa_id"), agora)
-            salvar_json_no_s3(s3_client, dashboard, chave_da_empresa(empresa_id))
+
+            # Anexa comparação e previsão ao JSON da empresa para o front consumir diretamente.
+            comp_items = comparacao_por_empresa.get(str(empresa_id), []) if 'comparacao_por_empresa' in locals() else []
+
+            combined = {
+                "empresa_id": str(empresa_id),
+                "empresa_nome": EMPRESAS_NOMES.get(str(empresa_id)),
+                "dashboard": dashboard.get("dashboard"),
+                "alert_sender_data": alertas.get("alert_sender_data"),
+                "comparacao": comp_items,
+            }
+
+            salvar_json_no_s3(s3_client, combined, chave_da_empresa(empresa_id))
+            # Ainda gravamos o arquivo de alertas separado para o sistema de envio de alertas
             salvar_json_no_s3(s3_client, alertas, chave_alertas_da_empresa(empresa_id))
 
         print("\n[SUCESSO] Pipeline Silver -> Gold executado com êxito!")
@@ -550,3 +836,5 @@ def lambda_handler(event, context):
 
 if __name__ == "__main__":
     executar_gold()
+
+

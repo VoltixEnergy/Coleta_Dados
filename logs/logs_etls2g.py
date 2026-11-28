@@ -17,11 +17,12 @@ BUCKET_SILVER_AFTER_PREFIX = "logs/processed/"
 
 def get_data_from_database(connection):
   query = """
-    SELECT empresa_id, endereco_mac, nome
-    FROM instancia
-    WHERE deletado_em IS NULL
-      AND status = 1 
-  """
+    SELECT i.empresa_id, i.endereco_mac, e.nome
+    FROM instancia i
+    LEFT JOIN empresa e ON e.id = i.empresa_id
+    WHERE i.deletado_em IS NULL
+      AND i.status = 1
+"""
 
   try:
     cursor = connection.cursor()
