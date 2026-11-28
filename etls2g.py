@@ -26,8 +26,12 @@ FUSO_COLETA = "America/Sao_Paulo"
 
 JANELA_HORAS = 1          # quanto tempo para trás o gráfico mostra
 BUCKET_MINUTOS = 5        # cada ponto do gráfico resume 5 minutos
-INATIVO_APOS_MIN = 60     # sem leitura há mais que isso = servidor inativo
 MAX_ARQUIVOS_SILVER = 20 # lê no máximo os 200 arquivos mais recentes do Silver
+
+ALERTA_ABAIXO_MINIMO = -1   # valor abaixo do mínimo cadastrado
+ALERTA_PROXIMO_MAXIMO = 0   # valor já chegou a 75% do máximo (sem ultrapassá-lo)
+ALERTA_ACIMA_MAXIMO = 1     # valor acima do máximo cadastrado
+PROXIMO_MAXIMO_PCT = 0.75   # a partir de quanto do máximo vira "próximo do máximo"
 
 # Métricas que têm mínimo e máximo no banco:
 #   coluna do CSV: (nome exibido, unidade, mínimo padrão, máximo padrão)
@@ -308,7 +312,7 @@ def calcular_scores(m):
     return m
 
 
-def montar_graficos(df, metricas, agora):
+def montar_graficos(df, metricas):
     """
     Série temporal para os dois gráficos: um ponto a cada BUCKET_MINUTOS, cobrindo
     JANELA_HORAS. Em cada ponto: meio-termo das leituras de cada servidor (MAC) e, depois,
@@ -320,7 +324,7 @@ def montar_graficos(df, metricas, agora):
     freq = f"{BUCKET_MINUTOS}min"
     df["bucket"] = df["created_at"].dt.floor(freq)
 
-    fim = max(df["bucket"].max(), (agora - pd.Timedelta(minutes=INATIVO_APOS_MIN)).floor(freq))
+    fim = df["bucket"].max()
     inicio = fim - pd.Timedelta(hours=JANELA_HORAS)
     grade = pd.date_range(inicio, fim, freq=freq)
 
@@ -341,10 +345,10 @@ def montar_graficos(df, metricas, agora):
     }
 
 
-def resumir_instancias(df, metricas, agora):
+def resumir_instancias(df, metricas):
     """
     Uma linha por servidor (MAC), com as métricas dos últimos BUCKET_MINUTOS minutos dele
-    (meio-termo, para um pico isolado não assustar) e se está ativo ou não.
+    (meio-termo, para um pico isolado não assustar). Todo servidor com leitura conta como ativo.
     """
     df = df.copy()
     df["ultima_leitura"] = df.groupby("mac_address")["created_at"].transform("max")
@@ -353,14 +357,16 @@ def resumir_instancias(df, metricas, agora):
     m = meio_termo_por_grupo(recentes, ["mac_address"], metricas)
     m = calcular_scores(m)
     m["ultima_leitura"] = df.groupby("mac_address")["created_at"].max()
-    m["ativa"] = (agora - m["ultima_leitura"]) <= pd.Timedelta(minutes=INATIVO_APOS_MIN)
+    m["ativa"] = True
     return m.sort_index()
 
 
 def montar_alertas(m):
     """
     Gera um alerta quando uma métrica de um servidor ATIVO sai da faixa [mínimo, máximo]
-    cadastrada no banco. O metric_id é o id da métrica (tabela metrica) daquele servidor.
+    cadastrada no banco, ou quando chega a 75% do máximo. O metric_id é o id da métrica
+    (tabela metrica) daquele servidor. O alert_type indica o tipo:
+      -1 = abaixo do mínimo | 0 = próximo do máximo (>= 75%) | 1 = acima do máximo
     """
     alertas = []
     ativos = m[m["ativa"]]
@@ -382,9 +388,14 @@ def montar_alertas(m):
                 continue
 
             if valor > limite_max:
+                tipo = ALERTA_ACIMA_MAXIMO
                 lado, frase, limite = "acima do máximo", "ultrapassou o limite máximo", limite_max
             elif valor < limite_min:
+                tipo = ALERTA_ABAIXO_MINIMO
                 lado, frase, limite = "abaixo do mínimo", "ficou abaixo do limite mínimo", limite_min
+            elif valor >= limite_max * PROXIMO_MAXIMO_PCT:
+                tipo = ALERTA_PROXIMO_MAXIMO
+                lado, frase, limite = "próximo do máximo", "está próximo do limite máximo", limite_max
             else:
                 continue
 
@@ -396,8 +407,9 @@ def montar_alertas(m):
                     f"{lado} configurado ({numero(limite)} {unidade})."
                 ),
                 "metric_id": dados["metrica_id"],
+                "alert_type": tipo,  # -1 abaixo do mínimo | 0 próximo do máximo | 1 acima do máximo
                 "created_at": iso_utc(ativos.at[mac, "ultima_leitura"]),
-                "_servidor": mac,  # só para contar; removido depois
+                "_servidor": mac, 
             })
 
     if sem_cadastro:
@@ -408,7 +420,7 @@ def montar_alertas(m):
     return alertas
 
 
-def montar_dashboard(df, agora):
+def montar_dashboard(df):
     """
     Devolve dois dicionários:
       - dashboard: o que o dashboard consome (chave "dashboard")
@@ -416,8 +428,8 @@ def montar_dashboard(df, agora):
     """
     metricas = metricas_disponiveis(df)
 
-    graficos = montar_graficos(df, metricas, agora)
-    m = resumir_instancias(df, metricas, agora)
+    graficos = montar_graficos(df, metricas)
+    m = resumir_instancias(df, metricas)
     alertas = montar_alertas(m)
 
     instancias = []
@@ -501,19 +513,6 @@ def executar_gold():
 
         df = preparar_dados(df)
 
-        agora = pd.Timestamp.now(tz="UTC")
-        ultima_leitura = df["created_at"].max()
-        if os.getenv("MODO_DEMO") == "1":
-            # Para testes e apresentação com dados antigos: a leitura mais recente vira o "agora".
-            agora = ultima_leitura
-            print("[DEMO] MODO_DEMO=1: a leitura mais recente está sendo tratada como 'agora'.")
-        elif agora - ultima_leitura > pd.Timedelta(minutes=INATIVO_APOS_MIN):
-            print(
-                f"[Aviso] Última leitura: {iso_utc(ultima_leitura)}. Agora: {iso_utc(agora)}. "
-                f"Sem dados novos há mais de {INATIVO_APOS_MIN} min: todos os servidores "
-                "aparecem como inativos, com valores 0."
-            )
-
         # Servidores que não estão no banco não têm empresa: não dá para saber em qual JSON entram.
         df["empresa_id"] = df["mac_address"].map(EMPRESAS)
         sem_empresa = sorted(df.loc[df["empresa_id"].isna(), "mac_address"].unique())
@@ -526,7 +525,7 @@ def executar_gold():
 
         # Um JSON por empresa: cada um só enxerga os servidores da própria empresa.
         for empresa_id, df_empresa in df.groupby("empresa_id"):
-            dashboard, alertas = montar_dashboard(df_empresa.drop(columns="empresa_id"), agora)
+            dashboard, alertas = montar_dashboard(df_empresa.drop(columns="empresa_id"))
             salvar_json_no_s3(s3_client, dashboard, chave_da_empresa(empresa_id))
             salvar_json_no_s3(s3_client, alertas, chave_alertas_da_empresa(empresa_id))
 
