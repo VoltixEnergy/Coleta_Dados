@@ -96,13 +96,19 @@ def limpar_e_transformar_dados(df):
 
     df["mac_address"] = df["mac_address"].str.upper().str.strip().str.replace(":", "")
 
-    df["created_at"] = pd.to_datetime(
-        df["ts"],
-        errors="coerce",
-        unit="ms"
-    ).dt.strftime("%d/%m/%Y %H:%M:%S")
+    ts_num = pd.to_numeric(df["ts"], errors="coerce")
 
-    df.drop(columns=['ts'], inplace=True)
+    df["created_at"] = (
+        pd.to_datetime(ts_num, unit="ms", utc=True, errors="coerce")
+          .dt.strftime("%d/%m/%Y %H:%M:%S")
+    )
+
+    invalidos = df["created_at"].isna().sum()
+    if invalidos:
+        print(f"[DATA CLEAN] {invalidos} linha(s) com ts inválido descartada(s).")
+    df = df.dropna(subset=["created_at"])
+
+    df.drop(columns=["ts"], inplace=True)
 
     return df
 
