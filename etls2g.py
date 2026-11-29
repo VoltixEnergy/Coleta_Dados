@@ -21,7 +21,7 @@ BUCKET_GOLD = os.getenv("S3_BUCKET_GOLD")
 PREFIXO_SILVER = "silver/detalhado/"   # de onde lemos
 PASTA_GOLD = "gold/"                   # dashboard de cada empresa -> gold/<id_da_empresa>.json
 PASTA_ALERTAS = "alerts/"              # alertas de cada empresa  -> alerts/<id_da_empresa>.json
-PASTA_COMPARACAO = "gold/comparacao/"
+PASTA_COMPARACAO = "comparacao/"
 
 FUSO_COLETA = "America/Sao_Paulo"
 
