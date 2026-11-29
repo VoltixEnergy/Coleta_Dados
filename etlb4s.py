@@ -223,6 +223,9 @@ def executar_etl():
         chave_detalhada = f"silver/detalhado/telemetria_limpa_{carimbo}.csv"
         salvar_csv_no_s3(s3_client, df_limpo, chave_detalhada)
 
+        chave_dev = f"silver/comparacao/dev_{carimbo}.csv"
+        salvar_csv_no_s3(s3_client, df_limpo, chave_dev)
+
         chave_resumo = f"silver/agregado/telemetria_resumo_estatistico_{carimbo}.csv"
         salvar_csv_no_s3(s3_client, df_resumo, chave_resumo)
 
