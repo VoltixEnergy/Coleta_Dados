@@ -264,12 +264,21 @@ def build_top_logs(df, logs_window_hours=LOGS_WINDOW_HOURS):
   return output
 
 
+def build_last_modification(reference_time=None):
+  if reference_time is None:
+    reference_time = get_reference_time()
+
+  moment = pd.Timestamp(reference_time)
+  return f"Última atualização em {moment.strftime('%d/%m/%Y')} às {moment.strftime('%H:%M')}"
+
+
 def build_company_payload(df_company, reference_time=None):
   logs_volume = get_log_levels(df_company)
   status = get_application_status(df_company)
   distincts_errors = get_distinct_errors(df_company)
 
   return {
+    "lastModification": build_last_modification(reference_time),
     "chart": {
       "historic": build_historic_chart(df_company, reference_time=reference_time),
       "server": build_server_chart(df_company)
@@ -651,6 +660,7 @@ def run_section_9_tests():
 
   payload = build_company_payload(df_company, reference_time=base_time)
   json.dumps(payload, ensure_ascii=False)
+  assert payload["lastModification"] == "Última atualização em 16/11/2026 às 20:00"
 
   print("[INFO] Testes da seção 9 executados com sucesso.")
   
