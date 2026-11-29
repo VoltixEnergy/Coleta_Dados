@@ -32,13 +32,13 @@ def get_containers_name():
 
   return container_names, active_containers
 
-def get_container_logs(names: list, since: str):
+def get_container_logs(names: list, since: str, until: str):
   container_logs = {}
   
   try:
     for name in names:
       query = subprocess.check_output(
-          f"docker logs --since {since} {name}",
+          f"docker logs --since {since} --until {until} {name}",
           shell=True
       ).decode("utf-8")
       query_splited = query.split("\n")
@@ -90,9 +90,9 @@ def transform_logs_to_csv_text(logs: dict, all_containers, active_containers):
     csv_output += "\n"
   return csv_output
 
-def main(since: str = "5m"):
+def main(since: str, until: str):
   containers_name, active_containers = get_containers_name()
-  logs = get_container_logs(containers_name, since)
+  logs = get_container_logs(containers_name, since, until)
   csv_text = transform_logs_to_csv_text(logs, len(containers_name), active_containers)
 
   return csv_text

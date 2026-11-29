@@ -1,5 +1,5 @@
 import csv
-import datetime
+from datetime import datetime, timezone
 import os
 import subprocess
 import boto3
@@ -270,7 +270,7 @@ def capturar():
         f"{', '.join(metricas_ativas)}"
     )
 
-    horario_nome = datetime.datetime.now().strftime(
+    horario_nome = datetime.now().strftime(
         "%d-%m-%Y-%H-%M-%S"
     )
 
@@ -291,6 +291,7 @@ def capturar():
 
     rede_anterior = psutil.net_io_counters()
 
+    inicio_coleta = datetime.now(timezone.utc)
     # Abre e grava o arquivo CSV localmente
     with open(
         caminho_arquivo_local,
@@ -323,7 +324,7 @@ def capturar():
             )
 
             horario_atual = (
-                datetime.datetime.now().strftime(
+                datetime.now().strftime(
                     "%d/%m/%Y %H:%M:%S"
                 )
             )
@@ -505,9 +506,9 @@ def capturar():
         "\nCaptura local finalizada com sucesso."
     )
 
-
+    fim_coleta = datetime.now(timezone.utc)
     log_file_path = f"./data/{mac_formatado}--{horario_nome}--logs.csv"
-    csv_text = logs_collector.main(f"{DURACAO_MINUTOS}m")
+    csv_text = logs_collector.main(_rfc3339(inicio_coleta), _rfc3339(fim_coleta))
     with open(log_file_path, "w", encoding="utf-8") as file:
       file.write(csv_text)
 
@@ -521,6 +522,9 @@ def capturar():
         caminho_arquivo_local,
         f"data/{nome_arquivo_apenas}"
     )
+
+def _rfc3339(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 if __name__ == "__main__":
     capturar()
