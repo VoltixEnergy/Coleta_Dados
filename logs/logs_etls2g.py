@@ -308,7 +308,18 @@ def move_processed_files(s3_client, keys):
 
   print(f"[LOAD] {len(keys)} arquivo(s) movido(s) para '{BUCKET_SILVER_AFTER_PREFIX}'.")
 
-def load_csvs_from_silver(s3_client):
+def get_window_bounds(reference_time):
+  # Mesma janela do gráfico histórico: 36 buckets de 20 min (12h), fim exclusivo.
+  window_end = pd.Timestamp(reference_time).floor(f"{HISTORIC_BUCKET_MINUTES}min")
+  window_start = window_end - pd.Timedelta(minutes=(HISTORIC_BUCKETS - 1) * HISTORIC_BUCKET_MINUTES)
+  window_limit = window_end + pd.Timedelta(minutes=HISTORIC_BUCKET_MINUTES)
+  return window_start, window_limit
+
+
+def load_csvs_from_silver(s3_client, reference_time=None):
+  if reference_time is None:
+    reference_time = get_reference_time()
+
   cutoff = datetime.now(ZoneInfo("UTC")) - timedelta(hours=HISTORIC_WINDOW_HOURS + 1)
 
   new_files, recent_processed = [], []
@@ -323,8 +334,12 @@ def load_csvs_from_silver(s3_client):
       else:
         new_files.append(obj)
 
+  # Todos os arquivos novos devem ser movidos para processed/, mesmo que
+  # seus logs estejam fora da janela (senão seriam relidos a cada execução).
+  read_keys = [obj["Key"] for obj in new_files]
+
   if not new_files and not recent_processed:
-    return pd.DataFrame(), []
+    return pd.DataFrame(), read_keys
 
   df_list = []
   for obj in new_files + recent_processed:
@@ -342,7 +357,10 @@ def load_csvs_from_silver(s3_client):
   df = pd.concat(df_list, ignore_index=True)
   df = df[df["created_at"].notna()].copy()
 
-  read_keys = [obj["Key"] for obj in new_files]  # só os novos serão movidos
+  # Limita TODO o payload (gráficos, KPIs e top logs) às últimas 12h
+  window_start, window_limit = get_window_bounds(reference_time)
+  df = df[(df["created_at"] >= window_start) & (df["created_at"] < window_limit)].copy()
+
   return df, read_keys
 
 def get_log_levels(df: pd.DataFrame):
@@ -432,15 +450,20 @@ def main_pipeline():
   instance_lookup = build_instance_lookup(database_response)
   print(f"[EXTRACT] {len(companies_with_instances)} empresa(s) ativa(s) encontrada(s) no banco.")
 
+  reference_time = get_reference_time()
+  move_processed = os.getenv("MOVE_PROCESSED", "true").lower() == "true"
+
   try:
     s3_client = boto3.client("s3")
-    df, processed_keys = load_csvs_from_silver(s3_client)
+    df, processed_keys = load_csvs_from_silver(s3_client, reference_time=reference_time)
   except Exception as e:
     print(f"[EXTRACT] Erro na conexão com o bucket: {e}")
     raise
 
   if df.empty:
     print("[INFO] Fluxo interrompido: nenhum dado para processar.")
+    if move_processed and processed_keys:
+      move_processed_files(s3_client, processed_keys)
     return
 
   df["message"] = df["message"].fillna("")
@@ -461,14 +484,14 @@ def main_pipeline():
   df = df[df["empresa_id"].notna()].copy()
   if df.empty:
     print("[INFO] Fluxo interrompido: nenhum log com MAC conhecido.")
+    if move_processed and processed_keys:
+      move_processed_files(s3_client, processed_keys)
     return
 
-  reference_time = get_reference_time()
   for company_id, df_company in df.groupby("empresa_id"):
     payload = build_company_payload(df_company.copy(), reference_time=reference_time)
     upload_json_to_gold(s3_client, company_id, payload)
 
-  move_processed = os.getenv("MOVE_PROCESSED", "true").lower() == "true"
   if move_processed and processed_keys:
     move_processed_files(s3_client, processed_keys)
 
