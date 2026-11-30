@@ -77,15 +77,18 @@ def conectar_banco():
 
 def carregar_empresas():
     """
-    Lê do banco a empresa dona de cada servidor (tabela instancia).
-    Devolve {mac: id_da_empresa}.
+    Lê do banco a empresa dona de cada servidor e o nome da instância (tabela instancia).
+    Devolve {mac: {"empresa_id": id_da_empresa, "nome": nome_da_instancia}}.
     """
     print(f"[BANCO] Conectando em '{os.getenv('DB_HOST')}' (banco '{os.getenv('DB_DATABASE', 'voltix')}')...")
     conexao = conectar_banco()
     try:
         cursor = conexao.cursor()
-        cursor.execute("SELECT endereco_mac, empresa_id FROM instancia WHERE deletado_em IS NULL")
-        empresas = {formatar_mac(mac): str(empresa_id) for mac, empresa_id in cursor.fetchall()}
+        cursor.execute("SELECT endereco_mac, empresa_id, nome FROM instancia WHERE deletado_em IS NULL")
+        empresas = {
+            formatar_mac(mac): {"empresa_id": str(empresa_id), "nome": nome}
+            for mac, empresa_id, nome in cursor.fetchall()
+        }
     finally:
         conexao.close()
 
@@ -169,7 +172,8 @@ def comparar_metricas(df_anterior, df_atual, empresas):
     for coluna, nome in METRICAS.items():
         comparacao[f"variacao_{nome}"] = comparacao[f"{coluna}_atual"] - comparacao[f"{coluna}_anterior"]
 
-    comparacao["empresa_id"] = comparacao["mac_address"].map(empresas)
+    comparacao["empresa_id"] = comparacao["mac_address"].map(lambda mac: empresas.get(mac, {}).get("empresa_id"))
+    comparacao["instancia_nome"] = comparacao["mac_address"].map(lambda mac: empresas.get(mac, {}).get("nome"))
 
     sem_empresa = sorted(comparacao.loc[comparacao["empresa_id"].isna(), "mac_address"].unique())
     if sem_empresa:
@@ -182,7 +186,7 @@ def comparar_metricas(df_anterior, df_atual, empresas):
 def agrupar_por_empresa(comparacao):
     """
     Monta {empresa_id: [itens]}, cada item com:
-      servidor, mac_address, ultima_leitura, atual, penultima, variacao
+      servidor, nome, mac_address, ultima_leitura, atual, penultima, variacao
     """
     grupos = {}
     for _, linha in comparacao.iterrows():
@@ -195,8 +199,10 @@ def agrupar_por_empresa(comparacao):
             servidor = int(servidor)
 
         ultima = linha["ultima_leitura_atual"]
+        nome = linha["instancia_nome"]
         grupos.setdefault(chave, []).append({
             "servidor": servidor,
+            "nome": nome if pd.notna(nome) else None,
             "mac_address": linha["mac_address"],
             "ultima_leitura": iso_utc(ultima) if pd.notna(ultima) else None,
             "atual": {nome: decimal_ou_nulo(linha[f"{col}_atual"]) for col, nome in METRICAS.items()},
