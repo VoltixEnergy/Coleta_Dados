@@ -21,11 +21,13 @@ BUCKET_GOLD = os.getenv("S3_BUCKET_GOLD")
 PREFIXO_SILVER = "silver/detalhado/"   # de onde lemos
 PASTA_GOLD = "gold/"                   # dashboard de cada empresa -> gold/<id_da_empresa>.json
 PASTA_ALERTAS = "alerts/"              # alertas de cada empresa  -> alerts/<id_da_empresa>.json
+PASTA_NOC = "noc/"                     # dash NOC específica      -> noc/<id_da_empresa>.json
 
 FUSO_COLETA = "America/Sao_Paulo"
 
 JANELA_HORAS = 1          # quanto tempo para trás o gráfico mostra
 BUCKET_MINUTOS = 5        # cada ponto do gráfico resume 5 minutos
+JANELA_NOC_HORAS = 5      # quanto tempo para trás o gráfico principal da dash NOC mostra
 MAX_ARQUIVOS_SILVER = 20 # lê no máximo os 200 arquivos mais recentes do Silver
 
 ALERTA_ABAIXO_MINIMO = -1   # valor abaixo do mínimo cadastrado
@@ -468,6 +470,125 @@ def montar_dashboard(df):
 
 
 # ==============================================================================
+# 3.1 TRANSFORM - DASH NOC ESPECÍFICA (gráfico principal + KPIs)
+# ==============================================================================
+def limites_do_servidor(mac, metrica):
+    """Mínimo e máximo de UMA métrica de UM servidor (banco ou, se não houver, o padrão)."""
+    _, _, padrao_minimo, padrao_maximo = METRICAS[metrica]
+    dados = LIMITES.get(mac, {}).get(metrica, {})
+    return dados.get("minimo", padrao_minimo), dados.get("maximo", padrao_maximo)
+
+
+def classificar_valor(valor, minimo, maximo):
+    """
+    Mesma regra de montar_alertas, para um valor só:
+      1 = acima do máximo | -1 = abaixo do mínimo | 0 = >= 75% do máximo | None = normal.
+    """
+    if pd.isna(valor) or pd.isna(minimo) or pd.isna(maximo) or maximo <= minimo:
+        return None
+    if valor > maximo:
+        return ALERTA_ACIMA_MAXIMO
+    if valor < minimo:
+        return ALERTA_ABAIXO_MINIMO
+    if valor >= maximo * PROXIMO_MAXIMO_PCT:
+        return ALERTA_PROXIMO_MAXIMO
+    return None
+
+
+STATUS_POR_TIPO = {
+    ALERTA_ACIMA_MAXIMO: "critical",
+    ALERTA_PROXIMO_MAXIMO: "warning",
+    ALERTA_ABAIXO_MINIMO: "low",
+}
+
+
+def ou_none(valor):
+    """Número com 2 casas para o JSON; vazio (NaN) vira null."""
+    return None if pd.isna(valor) else round(float(valor), 2)
+
+
+def montar_noc(df):
+    """
+    JSON da dash NOC específica de UMA empresa. Para cada servidor (MAC) e cada métrica:
+      - chart: série dos últimos JANELA_NOC_HORAS, um ponto a cada BUCKET_MINUTOS
+               (meio-termo das leituras do intervalo; intervalo sem leitura = null);
+      - min/max: limites cadastrados no banco (as linhas tracejadas do gráfico);
+      - kpis: status, atual, maior e menor registro da janela, alertas críticos de hoje
+              e quando foi o último alerta.
+    "Alerta" aqui é a mesma regra de montar_alertas, aplicada a cada intervalo de 5 min.
+    "Hoje" é o dia no fuso da coleta (FUSO_COLETA).
+    """
+    metricas = metricas_disponiveis(df)
+
+    df = df.copy()
+    freq = f"{BUCKET_MINUTOS}min"
+    df["bucket"] = df["created_at"].dt.floor(freq)
+
+    fim = df["bucket"].max()
+    inicio = fim - pd.Timedelta(hours=JANELA_NOC_HORAS)
+    grade = pd.date_range(inicio, fim, freq=freq)
+    inicio_hoje = fim.tz_convert(FUSO_COLETA).normalize().tz_convert("UTC")
+
+    # Uma linha por (servidor, intervalo de 5 min) com o histórico inteiro que temos.
+    por_bucket = meio_termo_por_grupo(df, ["mac_address", "bucket"], metricas)
+    atuais = resumir_instancias(df, metricas)  # valor "atual" de cada servidor
+
+    servidores = {}
+    for mac, historico in por_bucket.groupby(level="mac_address"):
+        historico = historico.droplevel("mac_address")
+        janela = historico.reindex(grade)               # buracos viram NaN
+        hoje = historico[historico.index >= inicio_hoje]
+
+        metricas_noc = {}
+        for coluna, (nome, unidade_padrao, _, _) in METRICAS.items():
+            minimo, maximo = limites_do_servidor(mac, coluna)
+            dados_banco = LIMITES.get(mac, {}).get(coluna, {})
+
+            serie = janela[coluna]
+            valores = historico[coluna].dropna()
+
+            tipos = valores.map(lambda v: classificar_valor(v, minimo, maximo)).dropna()
+            tipos_hoje = tipos[tipos.index >= inicio_hoje]
+            ultimo_alerta = tipos.index.max() if len(tipos) else None
+
+            atual = atuais.at[mac, coluna] if coluna in atuais.columns else float("nan")
+            tipo_atual = classificar_valor(atual, minimo, maximo)
+
+            metricas_noc[coluna] = {
+                "label": nome,
+                "unit": dados_banco.get("unidade", unidade_padrao),
+                "metric_id": dados_banco.get("metrica_id"),
+                "min": ou_none(minimo),
+                "max": ou_none(maximo),
+                "chart": [ou_none(v) for v in serie],
+                "kpis": {
+                    "status": "unknown" if pd.isna(atual) else STATUS_POR_TIPO.get(tipo_atual, "normal"),
+                    "current": ou_none(atual),
+                    "highest": ou_none(serie.max()),
+                    "lowest": ou_none(serie.min()),
+                    "critical_alerts_today": int((tipos_hoje == ALERTA_ACIMA_MAXIMO).sum()),
+                    "last_alert_at": iso_utc(ultimo_alerta) if ultimo_alerta is not None else None,
+                },
+            }
+
+        servidores[mac] = {
+            "name": nome_servidor(mac),
+            "last_update": iso_utc(atuais.at[mac, "ultima_leitura"]),
+            "metrics": metricas_noc,
+        }
+
+    return {
+        "noc": {
+            "generated_at": iso_utc(pd.Timestamp.now(tz="UTC")),
+            "window_hours": JANELA_NOC_HORAS,
+            "bucket_minutes": BUCKET_MINUTOS,
+            "labels": [iso_utc(ts) for ts in grade],
+            "servers": servidores,
+        }
+    }
+
+
+# ==============================================================================
 # 4. LOAD
 # ==============================================================================
 def chave_da_empresa(empresa_id):
@@ -478,6 +599,11 @@ def chave_da_empresa(empresa_id):
 def chave_alertas_da_empresa(empresa_id):
     """alerts/<id_da_empresa>.json (envio de alertas)"""
     return f"{PASTA_ALERTAS}{empresa_id}.json"
+
+
+def chave_noc_da_empresa(empresa_id):
+    """noc/<id_da_empresa>.json (dash NOC específica)"""
+    return f"{PASTA_NOC}{empresa_id}.json"
 
 
 def salvar_json_no_s3(s3_client, dados, chave_s3):
@@ -525,9 +651,11 @@ def executar_gold():
 
         # Um JSON por empresa: cada um só enxerga os servidores da própria empresa.
         for empresa_id, df_empresa in df.groupby("empresa_id"):
-            dashboard, alertas = montar_dashboard(df_empresa.drop(columns="empresa_id"))
+            df_empresa = df_empresa.drop(columns="empresa_id")
+            dashboard, alertas = montar_dashboard(df_empresa)
             salvar_json_no_s3(s3_client, dashboard, chave_da_empresa(empresa_id))
             salvar_json_no_s3(s3_client, alertas, chave_alertas_da_empresa(empresa_id))
+            salvar_json_no_s3(s3_client, montar_noc(df_empresa), chave_noc_da_empresa(empresa_id))
 
         print("\n[SUCESSO] Pipeline Silver -> Gold executado com êxito!")
 
