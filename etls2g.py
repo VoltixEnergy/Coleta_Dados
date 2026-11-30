@@ -403,7 +403,7 @@ def montar_alertas(m):
             alertas.append({
                 "title": f"{nome} {frase}",
                 "description": (
-                    f"{nome_servidor(mac)}: {nome} em {numero(valor)} {unidade}, "
+                    f"{nome} em {numero(valor)} {unidade}, "
                     f"{lado} configurado ({numero(limite)} {unidade})."
                 ),
                 "metric_id": dados["metrica_id"],
