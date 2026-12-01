@@ -71,6 +71,8 @@ PROXIMO_MAXIMO_PCT = 0.75   # a partir de quanto do máximo vira "próximo do m�
 
 # Preenchido na execução: a empresa dona de cada servidor (mac -> id da empresa).
 EMPRESAS = {}
+# Preenchido na execução: o nome de cada servidor cadastrado na tabela instancia (mac -> nome).
+NOMES = {}
 # Preenchido na execução: limite máximo de cada servidor (mac -> {"cpu": 80.0, "ram": 85.0, "disco": 90.0}).
 LIMITES = {}
 # Preenchido na execução: limite mínimo de cada servidor (mac -> {"cpu": 5.0, ...}).
@@ -95,8 +97,8 @@ def iso_utc(timestamp):
 
 
 def nome_servidor(mac_address):
-    """Nome mostrado na página: o próprio MAC, que é o que identifica o servidor."""
-    return str(mac_address)
+    """Nome mostrado na página: o nome da instância no banco (sem nome cadastrado, usa o MAC)."""
+    return NOMES.get(mac_address) or str(mac_address)
 
 
 def chave_da_empresa(empresa_id):
@@ -133,8 +135,13 @@ def carregar_empresas():
     conexao = conectar_banco()
     try:
         cursor = conexao.cursor()
-        cursor.execute("SELECT endereco_mac, empresa_id FROM instancia WHERE deletado_em IS NULL")
-        empresas = {formatar_mac(mac): str(empresa_id) for mac, empresa_id in cursor.fetchall()}
+        cursor.execute("SELECT endereco_mac, empresa_id, nome FROM instancia WHERE deletado_em IS NULL")
+        empresas = {}
+        for mac, empresa_id, nome in cursor.fetchall():
+            mac = formatar_mac(mac)
+            empresas[mac] = str(empresa_id)
+            if nome:
+                NOMES[mac] = str(nome).strip()
 
         # limites mínimo e máximo de CPU, RAM e disco de cada servidor (tabela metrica);
         # o máximo a página mostra como reta no gráfico e os dois definem o tipo do alerta
@@ -527,6 +534,7 @@ def montar_previsao(servidores):
                     ja_avisados.add(tipo)   # só o primeiro momento de cada tipo
                     alertas.append({
                         "data": visao["labels_previsao"][i],
+                        "servidor_id": s["id"],   # MAC: identifica o servidor mesmo se dois tiverem o mesmo nome
                         "servidor": s["nome"],
                         "componente": comp,
                         "alert_type": tipo,   # -1 abaixo do mínimo | 0 próximo do máximo | 1 acima do máximo
@@ -541,7 +549,7 @@ def montar_previsao(servidores):
             "passo_horas": cenario["passo_horas"],
             "periodo": cenario["periodo"],
             "alertas": alertas,
-            "servidores_em_alerta": len({a["servidor"] for a in alertas}),
+            "servidores_em_alerta": len({a["servidor_id"] for a in alertas}),
             "total_servidores": len(servidores),
             "visoes": visoes,
         }
