@@ -28,7 +28,8 @@ FUSO_COLETA = "America/Sao_Paulo"
 
 JANELA_HORAS = 1          # quanto tempo para trás o gráfico mostra
 BUCKET_MINUTOS = 5        # cada ponto do gráfico resume 5 minutos
-JANELA_NOC_HORAS = 5      # quanto tempo para trás o gráfico principal da dash NOC mostra
+JANELA_NOC_MINUTOS = 5    # quanto tempo para trás o gráfico principal da dash NOC mostra
+BUCKET_NOC_SEGUNDOS = 30  # cada ponto do gráfico da NOC resume 30 s (use 300 para pontos de 5 min)
 MAX_ARQUIVOS_SILVER = 200 # lê no máximo os 200 arquivos mais recentes do Silver
 
 ALERTA_ABAIXO_MINIMO = -1   # valor abaixo do mínimo cadastrado
@@ -268,7 +269,9 @@ def preparar_dados(df):
     df = df.copy()
     total_inicial = len(df)
 
-    df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce")
+    # O Silver grava a data como dia/mês/ano ("01/12/2026 12:10:05"). Sem dayfirst,
+    # o pandas lê 01/12 como 12 de janeiro. Datas ISO (2026-12-01 ...) continuam válidas.
+    df["created_at"] = pd.to_datetime(df["created_at"], dayfirst=True, errors="coerce")
     df = df.dropna(subset=["mac_address", "created_at"])
     if len(df) < total_inicial:
         print(f"[Aviso] {total_inicial - len(df)} linha(s) descartada(s) por MAC ou data inválidos.")
@@ -569,26 +572,26 @@ def ou_none(valor):
 def montar_noc(df):
     """
     JSON da dash NOC específica de UMA empresa. Para cada servidor (MAC) e cada métrica:
-      - chart: série dos últimos JANELA_NOC_HORAS, um ponto a cada BUCKET_MINUTOS
+      - chart: série dos últimos JANELA_NOC_MINUTOS, um ponto a cada BUCKET_NOC_SEGUNDOS
                (meio-termo das leituras do intervalo; intervalo sem leitura = null);
       - min/max: limites cadastrados no banco (as linhas tracejadas do gráfico);
       - kpis: status, atual, maior e menor registro da janela, alertas críticos de hoje
               e quando foi o último alerta.
-    "Alerta" aqui é a mesma regra de montar_alertas, aplicada a cada intervalo de 5 min.
+    "Alerta" aqui é a mesma regra de montar_alertas, aplicada a cada intervalo do gráfico.
     "Hoje" é o dia no fuso da coleta (FUSO_COLETA).
     """
     metricas = metricas_disponiveis(df)
 
     df = df.copy()
-    freq = f"{BUCKET_MINUTOS}min"
+    freq = f"{BUCKET_NOC_SEGUNDOS}s"
     df["bucket"] = df["created_at"].dt.floor(freq)
 
     fim = df["bucket"].max()
-    inicio = fim - pd.Timedelta(hours=JANELA_NOC_HORAS)
+    inicio = fim - pd.Timedelta(minutes=JANELA_NOC_MINUTOS)
     grade = pd.date_range(inicio, fim, freq=freq)
     inicio_hoje = fim.tz_convert(FUSO_COLETA).normalize().tz_convert("UTC")
 
-    # Uma linha por (servidor, intervalo de 5 min) com o histórico inteiro que temos.
+    # Uma linha por (servidor, intervalo do gráfico) com o histórico inteiro que temos.
     por_bucket = meio_termo_por_grupo(df, ["mac_address", "bucket"], metricas)
     atuais = resumir_instancias(df, metricas)  # valor "atual" de cada servidor
 
@@ -639,8 +642,8 @@ def montar_noc(df):
     return {
         "noc": {
             "generated_at": iso_utc(pd.Timestamp.now(tz="UTC")),
-            "window_hours": JANELA_NOC_HORAS,
-            "bucket_minutes": BUCKET_MINUTOS,
+            "window_minutes": JANELA_NOC_MINUTOS,
+            "bucket_seconds": BUCKET_NOC_SEGUNDOS,
             "labels": [iso_utc(ts) for ts in grade],
             "servers": servidores,
         }
