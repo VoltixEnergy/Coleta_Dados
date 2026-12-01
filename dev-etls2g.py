@@ -22,6 +22,10 @@ PASTA_SEM_EMPRESA = "sem_empresa"      # servidores que não estão no banco
 
 FUSO_COLETA = "America/Sao_Paulo"
 
+# Limite de CSVs lidos por execução (evita ler o histórico inteiro quando
+# algum servidor cadastrado nunca tem duas coletas, ex: desligado)
+MAX_ARQUIVOS_LIDOS = int(os.getenv("COMPARACAO_MAX_ARQUIVOS", "200"))
+
 # coluna do CSV -> nome da chave no JSON
 METRICAS = {
     "cpu_use_percent":    "cpu",
@@ -96,10 +100,11 @@ def carregar_empresas():
     return empresas
 
 
-def carregar_ultimas_execucoes(s3_client):
+def carregar_ultimas_execucoes(s3_client, macs_esperados=None):
     """
-    Lê os dois CSVs mais recentes de 'silver/detalhado/':
-    a penúltima e a última coleta. Devolve (df_anterior, df_atual) ou (None, None).
+    Para CADA servidor (MAC), acha os dois CSVs mais recentes em que ele aparece:
+    a última e a penúltima coleta daquele servidor.
+    Devolve (df_anterior, df_atual) só com os servidores que têm as duas, ou (None, None).
     """
     print(f"[EXTRACT] Listando '{PREFIXO_SILVER}' no bucket '{BUCKET_SILVER}'...")
 
@@ -114,17 +119,53 @@ def carregar_ultimas_execucoes(s3_client):
         print("[Aviso] Não existem arquivos suficientes para comparação.")
         return None, None
 
-    # Do mais antigo para o mais recente
-    arquivos.sort(key=lambda obj: obj["LastModified"])
-    chave_anterior = arquivos[-2]["Key"]
-    chave_atual = arquivos[-1]["Key"]
+    # Do mais recente para o mais antigo
+    arquivos.sort(key=lambda obj: obj["LastModified"], reverse=True)
 
     def ler_arquivo(chave):
         resposta = s3_client.get_object(Bucket=BUCKET_SILVER, Key=chave)
         return pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";")
 
-    print(f"[EXTRACT] Penúltima: {chave_anterior} | Última: {chave_atual}")
-    return ler_arquivo(chave_anterior), ler_arquivo(chave_atual)
+    atual = {}     # mac -> linhas da coleta mais recente daquele servidor
+    anterior = {}  # mac -> linhas da penúltima coleta daquele servidor
+    lidos = 0
+
+    for obj in arquivos[:MAX_ARQUIVOS_LIDOS]:
+        df = ler_arquivo(obj["Key"])
+        lidos += 1
+
+        if "mac_address" not in df.columns:
+            print(f"[Aviso] '{obj['Key']}' não tem a coluna mac_address, ignorado.")
+            continue
+
+        df = df.dropna(subset=["mac_address"])
+        df["mac_address"] = df["mac_address"].apply(formatar_mac)
+
+        for mac, linhas in df.groupby("mac_address"):
+            if mac not in atual:
+                atual[mac] = linhas
+            elif mac not in anterior:
+                anterior[mac] = linhas
+
+        # Para de ler quando todos os servidores cadastrados já têm as duas coletas
+        if macs_esperados and all(mac in anterior for mac in macs_esperados):
+            break
+
+    print(f"[EXTRACT] {lidos} arquivo(s) lido(s).")
+
+    sem_penultima = sorted(set(atual) - set(anterior))
+    if sem_penultima:
+        print(f"[Aviso] Servidores com só uma coleta (fora da comparação): {sem_penultima}")
+
+    if not anterior:
+        print("[Aviso] Nenhum servidor tem duas coletas para comparar.")
+        return None, None
+
+    print(f"[EXTRACT] {len(anterior)} servidor(es) com última e penúltima coleta.")
+
+    df_atual = pd.concat([atual[mac] for mac in anterior], ignore_index=True)
+    df_anterior = pd.concat(list(anterior.values()), ignore_index=True)
+    return df_anterior, df_atual
 
 
 # ==============================================================================
@@ -229,7 +270,7 @@ def salvar_json_no_s3(s3_client, dados, chave_s3):
 # 5. ORQUESTRAÇÃO / FLUXO PRINCIPAL
 # ==============================================================================
 def executar_comparacao():
-    """Penúltima x última coleta do Silver -> variação por servidor -> comparacao/<empresa>.json."""
+    """Última x penúltima coleta de CADA servidor no Silver -> variação -> comparacao/<empresa>.json."""
     try:
         if not BUCKET_SILVER or not BUCKET_GOLD:
             raise ValueError("Defina as variáveis S3_BUCKET_SILVER e S3_BUCKET_GOLD.")
@@ -238,7 +279,7 @@ def executar_comparacao():
 
         empresas = carregar_empresas()
 
-        df_anterior, df_atual = carregar_ultimas_execucoes(s3_client)
+        df_anterior, df_atual = carregar_ultimas_execucoes(s3_client, set(empresas.keys()))
         if df_anterior is None or df_atual is None:
             print("[Info] Comparação não realizada.")
             return
