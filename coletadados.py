@@ -2,6 +2,7 @@ import csv
 from datetime import datetime, timezone
 import os
 import subprocess
+import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 import mysql.connector
@@ -527,4 +528,9 @@ def _rfc3339(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 if __name__ == "__main__":
-    capturar()
+    while True:
+        try:
+            capturar()
+        except Exception as err:
+            print(f"[Erro] Falha no ciclo de captura: {err}")
+            time.sleep(30)  # espera um pouco antes de tentar de novo
