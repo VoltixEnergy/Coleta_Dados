@@ -1,11 +1,12 @@
 import os
 import io
 import json
+import unicodedata
 import pandas as pd
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
-import mysql.connector  
+import mysql.connector
 
 
 
@@ -21,12 +22,14 @@ BUCKET_GOLD = os.getenv("S3_BUCKET_GOLD")
 PREFIXO_SILVER = "silver/detalhado/"   # de onde lemos
 PASTA_GOLD = "gold/"                   # dashboard de cada empresa -> gold/<id_da_empresa>.json
 PASTA_ALERTAS = "alerts/"              # alertas de cada empresa  -> alerts/<id_da_empresa>.json
+PASTA_NOC = "noc/"                     # dash NOC específica      -> noc/<id_da_empresa>.json
 
 FUSO_COLETA = "America/Sao_Paulo"
 
 JANELA_HORAS = 1          # quanto tempo para trás o gráfico mostra
 BUCKET_MINUTOS = 5        # cada ponto do gráfico resume 5 minutos
-MAX_ARQUIVOS_SILVER = 20 # lê no máximo os 200 arquivos mais recentes do Silver
+JANELA_NOC_HORAS = 5      # quanto tempo para trás o gráfico principal da dash NOC mostra
+MAX_ARQUIVOS_SILVER = 200 # lê no máximo os 200 arquivos mais recentes do Silver
 
 ALERTA_ABAIXO_MINIMO = -1   # valor abaixo do mínimo cadastrado
 ALERTA_PROXIMO_MAXIMO = 0   # valor já chegou a 75% do máximo (sem ultrapassá-lo)
@@ -45,11 +48,25 @@ METRICAS = {
     "package_drop_total": ("Pacotes perdidos", "un", 0, 100),
 }
 
+
+def normalizar_nome(texto):
+    """'Rede enviada' -> 'rede_enviada' (sem acento, minúsculo, espaço vira _)."""
+    texto = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode()
+    return texto.strip().lower().replace(" ", "_").replace("-", "_")
+
+
+# Aceita, no banco (especificacao.nome), tanto o nome da coluna do CSV
+# ("cpu_use_percent") quanto o nome exibido ("CPU", "Rede enviada"...).
+MAPA_METRICAS = {}
+for _coluna, (_nome, _, _, _) in METRICAS.items():
+    MAPA_METRICAS[normalizar_nome(_coluna)] = _coluna
+    MAPA_METRICAS[normalizar_nome(_nome)] = _coluna
+
 # Preenchido na execução com o mínimo e o máximo de cada métrica, lidos do banco:
 
 LIMITES = {}
 
-# Preenchido na execução: a empresa dona de cada servidor.   
+# Preenchido na execução: a empresa dona de cada servidor.
 
 
 EMPRESAS = {}
@@ -126,10 +143,16 @@ def carregar_silver(s3_client):
     lista_dfs = []
     for obj in arquivos:
         resposta = s3_client.get_object(Bucket=BUCKET_SILVER, Key=obj["Key"])
-        lista_dfs.append(pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";"))
+        # Tudo como texto aqui: a conversão para número (com vírgula ou ponto
+        # decimal) é feita em preparar_dados, de forma controlada.
+        lista_dfs.append(
+            pd.read_csv(io.BytesIO(resposta["Body"].read()), sep=";", dtype=str)
+        )
 
     df = pd.concat(lista_dfs, ignore_index=True)
     print(f"[EXTRACT] {len(arquivos)} arquivo(s) lido(s), {len(df)} registros.")
+    print(f"[DEBUG] Colunas do Silver: {list(df.columns)}")
+    print(f"[DEBUG] Amostra do Silver:\n{df.head(3).to_string()}")
     return df
 
 
@@ -183,13 +206,23 @@ def carregar_limites():
         conexao.close()
 
     limites = {}
-    for mac, metrica_id, metrica, minimo, maximo, unidade in linhas:
+    nomes_desconhecidos = set()
+    for mac, metrica_id, nome_banco, minimo, maximo, unidade in linhas:
+        # Traduz o nome da especificação do banco para a coluna do CSV
+        metrica = MAPA_METRICAS.get(normalizar_nome(nome_banco))
+        if metrica is None:
+            nomes_desconhecidos.add(str(nome_banco))
+            continue
+
         dados = {"metrica_id": str(metrica_id), "unidade": unidade}
         if minimo is not None:   # mínimo/máximo vazio no banco: vale o padrão da tabela METRICAS
             dados["minimo"] = float(minimo)
         if maximo is not None:
             dados["maximo"] = float(maximo)
         limites.setdefault(formatar_mac(mac), {})[metrica] = dados
+
+    if nomes_desconhecidos:
+        print(f"[Aviso] Nomes de especificação no banco sem correspondência nas METRICAS: {sorted(nomes_desconhecidos)}")
 
     print(f"[BANCO] {len(empresas)} servidor(es) e {len(limites)} com métricas cadastradas.")
     return limites, empresas
@@ -210,6 +243,22 @@ def metricas_disponiveis(df):
     return [c for c in COLUNAS_OBRIGATORIAS if c not in ("mac_address", "created_at")]
 
 
+def para_numero(serie):
+    """
+    Converte uma coluna de texto em número, aceitando vírgula decimal ("45,3")
+    e ponto decimal ("45.3"). Se vier no formato "1.234,5", o ponto é tratado
+    como separador de milhar.
+    """
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie
+
+    texto = serie.astype(str).str.strip()
+    tem_virgula = texto.str.contains(",", regex=False)
+    # Onde há vírgula, o ponto é milhar: remove o ponto e troca a vírgula por ponto
+    texto = texto.where(~tem_virgula, texto.str.replace(".", "", regex=False).str.replace(",", ".", regex=False))
+    return pd.to_numeric(texto, errors="coerce")
+
+
 def preparar_dados(df):
     """Confere as colunas, converte tipos e ajusta o fuso."""
     faltando = [c for c in COLUNAS_OBRIGATORIAS if c not in df.columns]
@@ -217,8 +266,12 @@ def preparar_dados(df):
         raise ValueError(f"Colunas ausentes no Silver: {faltando}")
 
     df = df.copy()
+    total_inicial = len(df)
+
     df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce")
     df = df.dropna(subset=["mac_address", "created_at"])
+    if len(df) < total_inicial:
+        print(f"[Aviso] {total_inicial - len(df)} linha(s) descartada(s) por MAC ou data inválidos.")
 
     # O MAC identifica o servidor: padroniza (maiúsculas e ":" como separador)
     # para "e0-d5-..." e "E0:D5:..." caírem no mesmo grupo.
@@ -227,18 +280,26 @@ def preparar_dados(df):
     )
 
     # O CSV não tem fuso: dizemos que é o horário local da coleta e convertemos para UTC.
+    antes_fuso = len(df)
     df["created_at"] = (
         df["created_at"]
         .dt.tz_localize(FUSO_COLETA, ambiguous="NaT", nonexistent="NaT")
         .dt.tz_convert("UTC")
     )
     df = df.dropna(subset=["created_at"])
+    if len(df) < antes_fuso:
+        print(f"[Aviso] {antes_fuso - len(df)} linha(s) descartada(s) por horário ambíguo/inexistente no fuso.")
 
     for coluna in metricas_disponiveis(df):
-        df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
+        df[coluna] = para_numero(df[coluna])
+
+    nulos = df[metricas_disponiveis(df)].isna().sum()
+    if nulos.any():
+        print(f"[Aviso] Valores não numéricos (viraram vazio) por coluna:\n{nulos[nulos > 0].to_string()}")
 
     df = df.drop_duplicates(subset=["mac_address", "created_at"])
     print(f"[TRANSFORM] {len(df)} registros válidos.")
+    print(f"[DEBUG] Período: {df['created_at'].min()} -> {df['created_at'].max()}")
     return df
 
 
@@ -403,13 +464,13 @@ def montar_alertas(m):
             alertas.append({
                 "title": f"{nome} {frase}",
                 "description": (
-                    f"{nome_servidor(mac)}: {nome} em {numero(valor)} {unidade}, "
+                    f"{nome} em {numero(valor)} {unidade}, "
                     f"{lado} configurado ({numero(limite)} {unidade})."
                 ),
                 "metric_id": dados["metrica_id"],
                 "alert_type": tipo,  # -1 abaixo do mínimo | 0 próximo do máximo | 1 acima do máximo
                 "created_at": iso_utc(ativos.at[mac, "ultima_leitura"]),
-                "_servidor": mac, 
+                "_servidor": mac,
             })
 
     if sem_cadastro:
@@ -468,6 +529,125 @@ def montar_dashboard(df):
 
 
 # ==============================================================================
+# 3.1 TRANSFORM - DASH NOC ESPECÍFICA (gráfico principal + KPIs)
+# ==============================================================================
+def limites_do_servidor(mac, metrica):
+    """Mínimo e máximo de UMA métrica de UM servidor (banco ou, se não houver, o padrão)."""
+    _, _, padrao_minimo, padrao_maximo = METRICAS[metrica]
+    dados = LIMITES.get(mac, {}).get(metrica, {})
+    return dados.get("minimo", padrao_minimo), dados.get("maximo", padrao_maximo)
+
+
+def classificar_valor(valor, minimo, maximo):
+    """
+    Mesma regra de montar_alertas, para um valor só:
+      1 = acima do máximo | -1 = abaixo do mínimo | 0 = >= 75% do máximo | None = normal.
+    """
+    if pd.isna(valor) or pd.isna(minimo) or pd.isna(maximo) or maximo <= minimo:
+        return None
+    if valor > maximo:
+        return ALERTA_ACIMA_MAXIMO
+    if valor < minimo:
+        return ALERTA_ABAIXO_MINIMO
+    if valor >= maximo * PROXIMO_MAXIMO_PCT:
+        return ALERTA_PROXIMO_MAXIMO
+    return None
+
+
+STATUS_POR_TIPO = {
+    ALERTA_ACIMA_MAXIMO: "critical",
+    ALERTA_PROXIMO_MAXIMO: "warning",
+    ALERTA_ABAIXO_MINIMO: "low",
+}
+
+
+def ou_none(valor):
+    """Número com 2 casas para o JSON; vazio (NaN) vira null."""
+    return None if pd.isna(valor) else round(float(valor), 2)
+
+
+def montar_noc(df):
+    """
+    JSON da dash NOC específica de UMA empresa. Para cada servidor (MAC) e cada métrica:
+      - chart: série dos últimos JANELA_NOC_HORAS, um ponto a cada BUCKET_MINUTOS
+               (meio-termo das leituras do intervalo; intervalo sem leitura = null);
+      - min/max: limites cadastrados no banco (as linhas tracejadas do gráfico);
+      - kpis: status, atual, maior e menor registro da janela, alertas críticos de hoje
+              e quando foi o último alerta.
+    "Alerta" aqui é a mesma regra de montar_alertas, aplicada a cada intervalo de 5 min.
+    "Hoje" é o dia no fuso da coleta (FUSO_COLETA).
+    """
+    metricas = metricas_disponiveis(df)
+
+    df = df.copy()
+    freq = f"{BUCKET_MINUTOS}min"
+    df["bucket"] = df["created_at"].dt.floor(freq)
+
+    fim = df["bucket"].max()
+    inicio = fim - pd.Timedelta(hours=JANELA_NOC_HORAS)
+    grade = pd.date_range(inicio, fim, freq=freq)
+    inicio_hoje = fim.tz_convert(FUSO_COLETA).normalize().tz_convert("UTC")
+
+    # Uma linha por (servidor, intervalo de 5 min) com o histórico inteiro que temos.
+    por_bucket = meio_termo_por_grupo(df, ["mac_address", "bucket"], metricas)
+    atuais = resumir_instancias(df, metricas)  # valor "atual" de cada servidor
+
+    servidores = {}
+    for mac, historico in por_bucket.groupby(level="mac_address"):
+        historico = historico.droplevel("mac_address")
+        janela = historico.reindex(grade)               # buracos viram NaN
+        hoje = historico[historico.index >= inicio_hoje]
+
+        metricas_noc = {}
+        for coluna, (nome, unidade_padrao, _, _) in METRICAS.items():
+            minimo, maximo = limites_do_servidor(mac, coluna)
+            dados_banco = LIMITES.get(mac, {}).get(coluna, {})
+
+            serie = janela[coluna]
+            valores = historico[coluna].dropna()
+
+            tipos = valores.map(lambda v: classificar_valor(v, minimo, maximo)).dropna()
+            tipos_hoje = tipos[tipos.index >= inicio_hoje]
+            ultimo_alerta = tipos.index.max() if len(tipos) else None
+
+            atual = atuais.at[mac, coluna] if coluna in atuais.columns else float("nan")
+            tipo_atual = classificar_valor(atual, minimo, maximo)
+
+            metricas_noc[coluna] = {
+                "label": nome,
+                "unit": dados_banco.get("unidade", unidade_padrao),
+                "metric_id": dados_banco.get("metrica_id"),
+                "min": ou_none(minimo),
+                "max": ou_none(maximo),
+                "chart": [ou_none(v) for v in serie],
+                "kpis": {
+                    "status": "unknown" if pd.isna(atual) else STATUS_POR_TIPO.get(tipo_atual, "normal"),
+                    "current": ou_none(atual),
+                    "highest": ou_none(serie.max()),
+                    "lowest": ou_none(serie.min()),
+                    "critical_alerts_today": int((tipos_hoje == ALERTA_ACIMA_MAXIMO).sum()),
+                    "last_alert_at": iso_utc(ultimo_alerta) if ultimo_alerta is not None else None,
+                },
+            }
+
+        servidores[mac] = {
+            "name": nome_servidor(mac),
+            "last_update": iso_utc(atuais.at[mac, "ultima_leitura"]),
+            "metrics": metricas_noc,
+        }
+
+    return {
+        "noc": {
+            "generated_at": iso_utc(pd.Timestamp.now(tz="UTC")),
+            "window_hours": JANELA_NOC_HORAS,
+            "bucket_minutes": BUCKET_MINUTOS,
+            "labels": [iso_utc(ts) for ts in grade],
+            "servers": servidores,
+        }
+    }
+
+
+# ==============================================================================
 # 4. LOAD
 # ==============================================================================
 def chave_da_empresa(empresa_id):
@@ -478,6 +658,11 @@ def chave_da_empresa(empresa_id):
 def chave_alertas_da_empresa(empresa_id):
     """alerts/<id_da_empresa>.json (envio de alertas)"""
     return f"{PASTA_ALERTAS}{empresa_id}.json"
+
+
+def chave_noc_da_empresa(empresa_id):
+    """noc/<id_da_empresa>.json (dash NOC específica)"""
+    return f"{PASTA_NOC}{empresa_id}.json"
 
 
 def salvar_json_no_s3(s3_client, dados, chave_s3):
@@ -512,6 +697,9 @@ def executar_gold():
             return
 
         df = preparar_dados(df)
+        if df.empty:
+            print("[Info] Nenhum registro válido após o preparo dos dados: nada foi gravado.")
+            return
 
         # Servidores que não estão no banco não têm empresa: não dá para saber em qual JSON entram.
         df["empresa_id"] = df["mac_address"].map(EMPRESAS)
@@ -525,9 +713,11 @@ def executar_gold():
 
         # Um JSON por empresa: cada um só enxerga os servidores da própria empresa.
         for empresa_id, df_empresa in df.groupby("empresa_id"):
-            dashboard, alertas = montar_dashboard(df_empresa.drop(columns="empresa_id"))
+            df_empresa = df_empresa.drop(columns="empresa_id")
+            dashboard, alertas = montar_dashboard(df_empresa)
             salvar_json_no_s3(s3_client, dashboard, chave_da_empresa(empresa_id))
             salvar_json_no_s3(s3_client, alertas, chave_alertas_da_empresa(empresa_id))
+            salvar_json_no_s3(s3_client, montar_noc(df_empresa), chave_noc_da_empresa(empresa_id))
 
         print("\n[SUCESSO] Pipeline Silver -> Gold executado com êxito!")
 
